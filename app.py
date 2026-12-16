@@ -1,15 +1,20 @@
 import base64
 import io
 import json
+import re
 import traceback
 import zipfile
 from datetime import datetime
+from html import escape as html_escape
 from pathlib import Path
 from typing import Any, Dict, List
+from urllib.parse import quote_plus
 
 import pandas as pd
 import streamlit as st
+from PIL import Image
 
+import ui_theme
 from pdf_exporter import generate_assets_zip, generate_menu_pdf, sanitize_filename
 from scraper import run_grabfood_scrape
 
@@ -18,16 +23,21 @@ CONFIG_FILE = APP_DIR / "user_settings.json"
 MAX_LINKS = 10
 
 
+def rm(price: str) -> str:
+    m = re.search(r"\d{1,5}(?:\.\d{1,2})?", price or "")
+    return f"RM {float(m.group(0)):.2f}" if m else (price or "")
+
+
 def load_settings() -> Dict[str, Any]:
     defaults = {
         "pdf_layout": "Catalog Grid (2 per row)",
         "scroll_speed": "Standard (0.6s)",
         "download_images": True,
+        "norm_rm": True,
     }
     if CONFIG_FILE.exists():
         try:
-            saved = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-            defaults.update(saved)
+            defaults.update(json.loads(CONFIG_FILE.read_text(encoding="utf-8")))
         except Exception:
             pass
     return defaults
@@ -37,11 +47,25 @@ def save_settings(data: Dict[str, Any]) -> None:
     CONFIG_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
 
 
-def bytes_to_data_uri(img_bytes: bytes | None) -> str:
-    if not img_bytes:
-        return ""
-    b64 = base64.b64encode(img_bytes).decode("ascii")
-    return f"data:image/jpeg;base64,{b64}"
+def thumb_uri(item: Dict[str, Any]) -> str:
+    """Small preview for the editor only. Cached on the item. Full photo stays untouched."""
+    cached = item.get("_thumb")
+    if cached is not None:
+        return cached
+    uri = ""
+    raw = item.get("image_bytes")
+    if raw:
+        try:
+            with Image.open(io.BytesIO(raw)) as im:
+                im = im.convert("RGB")
+                im.thumbnail((160, 160))
+                buf = io.BytesIO()
+                im.save(buf, format="JPEG", quality=70)
+            uri = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+        except Exception:
+            uri = ""
+    item["_thumb"] = uri
+    return uri
 
 
 def init_link_state() -> None:
@@ -68,34 +92,29 @@ def get_store_items(
     store_idx: int,
     edited_overrides: Dict[str, Dict[str, Any]] | None = None,
     active_categories: set[str] | None = None,
+    norm_rm: bool = True,
 ) -> List[Dict[str, Any]]:
-    """Returns filtered, edited items for a single store (never merged with other stores)."""
     overrides = edited_overrides or {}
     out: List[Dict[str, Any]] = []
-
     for i_idx, item in enumerate(store.get("items", [])):
-        row_key = f"{store_idx}:{i_idx}"
-        ov = overrides.get(row_key, {})
-
-        include = ov.get("Include", item.get("include", True))
-        if not include:
+        ov = overrides.get(f"{store_idx}:{i_idx}", {})
+        if not ov.get("Include", item.get("include", True)):
             continue
-
         cat = str(ov.get("Category", item.get("category", "Menu")) or "Menu").strip()
         if active_categories is not None and cat not in active_categories:
             continue
-
+        price_raw = str(ov.get("Price", item.get("price", "")) or "").strip()
         out.append(
             {
                 "category": cat,
                 "food_name": str(ov.get("Food Name", item.get("food_name", "")) or "").strip(),
-                "price": str(ov.get("Price", item.get("price", "")) or "").strip(),
+                "price": rm(price_raw) if norm_rm else price_raw,
                 "description": str(ov.get("Description", item.get("description", "")) or "").strip(),
                 "image_bytes": item.get("image_bytes"),
                 "image_url": item.get("image_url", ""),
+                "review": item.get("review", ""),
             }
         )
-
     return out
 
 
@@ -106,140 +125,73 @@ def build_single_store_zip(
     pdf_layout: str,
     notes: str,
     date_stamp: str,
-    folder_prefix: str = "",
 ) -> bytes:
-    """Creates a store-specific bundle containing its own PDF, Excel, and photos/ folder."""
-    store_slug = sanitize_filename(store_name, "GrabFood_Store")
-    base_dir = f"{folder_prefix.strip('/')}/{store_slug}" if folder_prefix else store_slug
+    store_slug = sanitize_filename(store_name, "Store")
+    base_dir = store_slug
 
     pdf_bytes = generate_menu_pdf(
-        restaurant_name=store_name,
-        source_url=source_url,
-        items=items,
-        layout_mode=pdf_layout,
-        notes=notes,
+        restaurant_name=store_name, source_url=source_url,
+        items=items, layout_mode=pdf_layout, notes=notes,
     )
     raw_store_zip = generate_assets_zip(
-        restaurant_name=store_name,
-        source_url=source_url,
-        items=items,
+        restaurant_name=store_name, source_url=source_url, items=items,
     )
 
     out_buf = io.BytesIO()
     with zipfile.ZipFile(out_buf, "w", compression=zipfile.ZIP_DEFLATED) as dst_zip:
         dst_zip.writestr(f"{base_dir}/{store_slug}_Menu_{date_stamp}.pdf", pdf_bytes)
-
         with zipfile.ZipFile(io.BytesIO(raw_store_zip), "r") as src_zip:
             for member in src_zip.infolist():
                 if member.is_dir():
                     continue
-                member_name = member.filename
-                lower_name = member_name.lower()
-                if lower_name.endswith(".xlsx") or lower_name.endswith(".xls"):
+                name = member.filename
+                if name.lower().endswith((".xlsx", ".xls")):
                     dst_zip.writestr(
-                        f"{base_dir}/{store_slug}_Menu_{date_stamp}.xlsx",
-                        src_zip.read(member_name),
+                        f"{base_dir}/{store_slug}_Menu_{date_stamp}.xlsx", src_zip.read(name)
                     )
                 else:
-                    clean_rel = member_name.lstrip("/")
-                    if not clean_rel.startswith("photos/"):
-                        clean_rel = f"photos/{Path(clean_rel).name}"
-                    dst_zip.writestr(f"{base_dir}/{clean_rel}", src_zip.read(member_name))
-
+                    rel = name.lstrip("/")
+                    if not rel.startswith("photos/"):
+                        rel = f"photos/{Path(rel).name}"
+                    dst_zip.writestr(f"{base_dir}/{rel}", src_zip.read(name))
     return out_buf.getvalue()
 
 
-def build_all_separated_zip(
-    stores: List[Dict[str, Any]],
-    selected_indices: List[int],
-    edited_overrides: Dict[str, Dict[str, Any]],
-    active_categories: set[str] | None,
-    pdf_layout: str,
-    notes: str,
-    date_stamp: str,
-) -> bytes:
-    """Bundles each selected store's separate PDF, Excel, and photos/ folder into one ZIP."""
+def build_all_separated_zip(per_store_zips: List[tuple[str, bytes]]) -> bytes:
     bundle_buf = io.BytesIO()
-    used_folders: Dict[str, int] = {}
-
-    with zipfile.ZipFile(bundle_buf, "w", compression=zipfile.ZIP_DEFLATED) as master_zip:
-        for s_idx in selected_indices:
-            store = stores[s_idx]
-            s_name = str(store.get("restaurant_name", f"Store_{s_idx + 1}") or f"Store_{s_idx + 1}").strip()
-            s_items = get_store_items(store, s_idx, edited_overrides, active_categories)
-            if not s_items:
-                continue
-
-            slug = sanitize_filename(s_name, f"Store_{s_idx + 1}")
-            count = used_folders.get(slug, 0) + 1
-            used_folders[slug] = count
-            folder_name = slug if count == 1 else f"{slug}_{count}"
-
-            single_zip_bytes = build_single_store_zip(
-                store_name=s_name,
-                source_url=store.get("source_url", ""),
-                items=s_items,
-                pdf_layout=pdf_layout,
-                notes=notes,
-                date_stamp=date_stamp,
-                folder_prefix="",
-            )
-
-            with zipfile.ZipFile(io.BytesIO(single_zip_bytes), "r") as sz:
+    used: Dict[str, int] = {}
+    with zipfile.ZipFile(bundle_buf, "w", compression=zipfile.ZIP_DEFLATED) as master:
+        for slug, data in per_store_zips:
+            count = used.get(slug, 0) + 1
+            used[slug] = count
+            folder = slug if count == 1 else f"{slug}_{count}"
+            with zipfile.ZipFile(io.BytesIO(data), "r") as sz:
                 for info in sz.infolist():
                     if info.is_dir():
                         continue
-                    rel_path = info.filename
-                    if rel_path.startswith(f"{slug}/"):
-                        rel_path = rel_path[len(slug) + 1 :]
-                    master_zip.writestr(f"{folder_name}/{rel_path}", sz.read(info.filename))
-
+                    rel = info.filename
+                    if rel.startswith(f"{slug}/"):
+                        rel = rel[len(slug) + 1:]
+                    master.writestr(f"{folder}/{rel}", sz.read(info.filename))
     return bundle_buf.getvalue()
 
 
-st.set_page_config(
-    page_title="GrabFood Menu & Photo Downloader",
-    page_icon="🍜",
-    layout="wide",
-)
-
-st.markdown(
-    """
-    <style>
-    .stButton > button[kind="primary"] {
-        background-color: #00B14F;
-        border-color: #00B14F;
-        color: white;
-        font-weight: 600;
-    }
-    .stButton > button[kind="primary"]:hover {
-        background-color: #009642;
-        border-color: #009642;
-    }
-    .block-container {
-        padding-top: 1.5rem;
-        padding-bottom: 2.5rem;
-    }
-    </style>
-    """,
-    unsafe_allow_html=True,
-)
-
+st.set_page_config(page_title="Menu & Photo Downloader", page_icon="🍜", layout="wide")
+ui_theme.inject()
 init_link_state()
 settings = load_settings()
 
-# --- SIDEBAR: EXPORT & SCRAPING OPTIONS ---
+# --- SIDEBAR ---
 with st.sidebar:
     st.header("⚙️ Export & Scraping Options")
-    st.caption(f"Supports up to {MAX_LINKS} GrabFood links per batch.")
-    st.caption("Each store keeps its own separate PDF, Excel & photo folder.")
+    st.caption(f"Up to {MAX_LINKS} links per batch.")
+    st.caption("Each store keeps its own PDF, Excel & photo folder.")
 
     pdf_layout = st.radio(
         "PDF Layout Style",
         ["Catalog Grid (2 per row)", "Compact Table List"],
         index=0 if "Grid" in settings.get("pdf_layout", "") else 1,
     )
-
     scroll_options = ["Fast (0.4s)", "Standard (0.6s)", "Thorough for Long Menus (1.0s)"]
     saved_scroll = settings.get("scroll_speed", "Standard (0.6s)")
     scroll_choice = st.selectbox(
@@ -253,11 +205,11 @@ with st.sidebar:
         "Standard (0.6s)": 0.6,
         "Thorough for Long Menus (1.0s)": 1.0,
     }
-
     download_images = st.checkbox(
         "Download food photos (up to 1200px)",
         value=bool(settings.get("download_images", True)),
     )
+    norm_rm = st.checkbox("Show prices as RM 12.50", value=bool(settings.get("norm_rm", True)))
 
     if st.button("💾 Save Preferences", use_container_width=True):
         save_settings(
@@ -265,23 +217,24 @@ with st.sidebar:
                 "pdf_layout": pdf_layout,
                 "scroll_speed": scroll_choice,
                 "download_images": download_images,
+                "norm_rm": norm_rm,
             }
         )
         st.success("Preferences saved!")
 
-# --- HEADER & STEP 1: MULTI-LINK INPUT ---
-st.title("🍜 GrabFood Menu & Photo Downloader")
-st.caption(
-    f"Add up to **{MAX_LINKS} GrabFood links**, choose which stores to export, and get **separate PDFs, Excel files, and photo folders** per store."
+# --- HEADER & STEP 1 ---
+ui_theme.hero(
+    "Menu & Photo Downloader",
+    f"Paste up to {MAX_LINKS} store links. Get a separate PDF, Excel and photos per store.",
 )
 
 with st.container(border=True):
-    st.subheader(f"1. Add GrabFood Links (Max {MAX_LINKS})")
+    st.subheader(f"1. Add Store Links (Max {MAX_LINKS})")
 
     with st.expander("📋 Quick Paste Multiple Links (one URL per line)", expanded=True):
         bulk_text = st.text_area(
-            "Paste multiple GrabFood URLs",
-            placeholder="https://food.grab.com/my/en/restaurant/store-1/...\nhttps://food.grab.com/my/en/restaurant/store-2/...",
+            "Paste multiple URLs",
+            placeholder="https://food.grab.com/my/en/restaurant/...\nhttps://jinju.geniuspos.com.my/",
             height=90,
             key="bulk_paste_textarea",
             label_visibility="collapsed",
@@ -305,30 +258,25 @@ with st.container(border=True):
             st.markdown(f"**#{idx + 1}**")
         with col_inp:
             val = st.text_input(
-                f"GrabFood URL {idx + 1}",
-                placeholder="https://food.grab.com/my/en/restaurant/...",
-                label_visibility="collapsed",
-                key=w_key,
+                f"URL {idx + 1}", placeholder="https://...",
+                label_visibility="collapsed", key=w_key,
             )
             updated_links.append(val)
         with col_rem:
             if len(links) > 1 and st.button("✖", key=f"remove_link_{idx}", help="Remove this link"):
                 current_vals = [
-                    st.session_state.get(f"grab_url_input_{j}", "")
-                    for j in range(len(links))
+                    st.session_state.get(f"grab_url_input_{j}", "") for j in range(len(links))
                 ]
-                remaining = [u for j, u in enumerate(current_vals) if j != idx]
-                sync_inputs_to_links(remaining)
+                sync_inputs_to_links([u for j, u in enumerate(current_vals) if j != idx])
                 st.rerun()
 
     st.session_state["grab_links"] = updated_links
 
     c_add, c_clear, c_spacer, c_go = st.columns([1.6, 1.4, 3.5, 2.2], vertical_alignment="center")
     with c_add:
-        add_disabled = len(st.session_state["grab_links"]) >= MAX_LINKS
         if st.button(
             f"➕ Add Link ({len(st.session_state['grab_links'])}/{MAX_LINKS})",
-            disabled=add_disabled,
+            disabled=len(st.session_state["grab_links"]) >= MAX_LINKS,
             use_container_width=True,
         ):
             current_vals = [
@@ -357,25 +305,31 @@ if start_btn:
                 valid_urls.append(cleaned)
         else:
             invalid_urls.append(cleaned)
-
     valid_urls = valid_urls[:MAX_LINKS]
 
     if invalid_urls:
         st.warning(f"Ignored invalid URL(s) not starting with https://: {', '.join(invalid_urls)}")
 
     if not valid_urls:
-        st.error("Please enter at least one valid GrabFood link starting with https://")
+        st.error("Please enter at least one valid link starting with https://")
     else:
         scraped_stores: List[Dict[str, Any]] = []
         total_urls = len(valid_urls)
+        progress_slot = st.empty()
+        ui_theme.panda_progress(progress_slot, 0.0, "Getting ready")
 
-        with st.status(f"Extracting {total_urls} GrabFood store(s)...", expanded=True) as status_box:
-            for u_idx, target_url in enumerate(valid_urls, start=1):
-                status_box.write(f"**[{u_idx}/{total_urls}]** Loading `{target_url}`")
+        with st.status(f"Extracting {total_urls} store(s)...", expanded=True) as status_box:
+            for u_idx, target_url in enumerate(valid_urls):
+                status_box.write(f"**[{u_idx + 1}/{total_urls}]** Loading `{target_url}`")
 
-                def make_step_cb(prefix: str):
-                    def _cb(msg: str) -> None:
-                        status_box.write(f"• {prefix}: {msg}")
+                def make_cb(i: int):
+                    def _cb(msg: str, frac: float = 0.0) -> None:
+                        ui_theme.panda_progress(
+                            progress_slot,
+                            (i + frac) / total_urls,
+                            f"Store {i + 1}/{total_urls}: {html_escape(msg[:120])}",
+                        )
+                        status_box.write(f"• Store {i + 1}: {msg}")
                     return _cb
 
                 try:
@@ -383,31 +337,32 @@ if start_btn:
                         url=target_url,
                         scroll_delay=scroll_delay_map[scroll_choice],
                         download_images=download_images,
-                        progress_cb=make_step_cb(f"Store {u_idx}"),
+                        progress_cb=make_cb(u_idx),
                     )
                     scraped_stores.append(store_data)
                 except Exception as exc:
-                    full_tb = traceback.format_exc()
-                    st.error(f"Store {u_idx} failed ({target_url}) — {type(exc).__name__}: {exc}")
-                    with st.expander(f"Traceback for Store {u_idx}"):
-                        st.code(full_tb, language="python")
+                    st.error(f"Store {u_idx + 1} failed ({target_url}) — {type(exc).__name__}: {exc}")
+                    with st.expander(f"Traceback for Store {u_idx + 1}"):
+                        st.code(traceback.format_exc(), language="python")
 
             total_dishes = sum(len(s.get("items", [])) for s in scraped_stores)
             st.session_state["scraped_stores"] = scraped_stores
             st.session_state["edited_overrides"] = {}
+            st.session_state.pop("packages", None)
             for idx in range(len(scraped_stores)):
                 st.session_state[f"store_export_sel_{idx}"] = True
 
             if scraped_stores:
+                ui_theme.panda_progress(progress_slot, 1.0, "All done")
                 status_box.update(
-                    label=f"Finished {len(scraped_stores)}/{total_urls} store(s) ({total_dishes} total dishes).",
+                    label=f"Finished {len(scraped_stores)}/{total_urls} store(s) ({total_dishes} dishes).",
                     state="complete",
                     expanded=False,
                 )
             else:
                 status_box.update(label="No stores were extracted.", state="error", expanded=True)
 
-# --- STEP 2: SELECT STORES, REVIEW & EDIT ITEMS ---
+# --- STEP 2 ---
 stores: List[Dict[str, Any]] = st.session_state.get("scraped_stores", [])
 if stores:
     st.divider()
@@ -443,7 +398,7 @@ if stores:
                     selected_store_indices.append(s_idx)
             with c_info:
                 st.markdown(f"**{s_name}**")
-                st.caption(f"{len(s_items)} dishes • {s_imgs} photos • {st_info.get('source_url', '')}")
+                st.caption(f"{len(s_items)} dishes • {s_imgs} photos downloaded • {st_info.get('source_url', '')}")
 
     all_cats = sorted(
         {
@@ -461,9 +416,7 @@ if stores:
         )
     with col_n2:
         selected_cats = st.multiselect(
-            "Filter Categories",
-            options=all_cats,
-            default=all_cats,
+            "Filter Categories", options=all_cats, default=all_cats,
             placeholder="All categories",
         )
 
@@ -483,18 +436,31 @@ if stores:
             if active_cat_set and cat_val not in active_cat_set:
                 continue
             r_keys.append(rk)
+            food = ov.get("Food Name", it.get("food_name", ""))
             rows.append(
                 {
                     "Include": ov.get("Include", it.get("include", True)),
-                    "Photo": bytes_to_data_uri(it.get("image_bytes")),
+                    "Photo": thumb_uri(it),
                     "Category": cat_val,
-                    "Food Name": ov.get("Food Name", it.get("food_name", "")),
+                    "Food Name": food,
                     "Price": ov.get("Price", it.get("price", "")),
                     "Description": ov.get("Description", it.get("description", "")),
+                    "Review": ("⚠ " + it["review"]) if it.get("review") else "",
+                    "Search": "https://www.google.com/search?q="
+                    + quote_plus(f"{s_name} {food} RM"),
                 }
             )
 
-        with st.expander(f"📋 {s_name} — {len(rows)} item(s) shown", expanded=(len(selected_store_indices) == 1)):
+        n_rev = sum(1 for it in store.get("items", []) if it.get("review"))
+        with st.expander(
+            f"📋 {s_name} — {len(rows)} item(s) shown",
+            expanded=(len(selected_store_indices) == 1),
+        ):
+            if n_rev:
+                st.warning(
+                    f"{n_rev} item(s) have no price or photo. "
+                    "Check them manually with the 🔎 Search link."
+                )
             if not rows:
                 st.info("No dishes match the active category filter for this store.")
             else:
@@ -511,6 +477,10 @@ if stores:
                         "Food Name": st.column_config.TextColumn("Food Name", width="large"),
                         "Price": st.column_config.TextColumn("Price", width="small"),
                         "Description": st.column_config.TextColumn("Description", width="large"),
+                        "Review": st.column_config.TextColumn("⚠ Review", width="medium"),
+                        "Search": st.column_config.LinkColumn(
+                            "🔎 Search", display_text="Search", width="small"
+                        ),
                     },
                 )
                 for pos, (_, r) in enumerate(edited_df.iterrows()):
@@ -525,62 +495,71 @@ if stores:
 
     st.session_state["edited_overrides"] = overrides
 
-    # --- STEP 3: SEPARATED DOWNLOADS ---
+    # --- STEP 3: build only on click ---
     st.divider()
     st.subheader("3. Download Separated Store Packages")
-    st.caption(
-        "Each store gets its **own PDF**, **own Excel file**, and **own photos/ folder**—never mixed together."
-    )
+    st.caption("Each store gets its own PDF, Excel file and photos/ folder. Edit first, then prepare.")
 
     date_stamp = datetime.now().strftime("%Y%m%d")
     ready_stores: List[tuple[int, str, List[Dict[str, Any]]]] = []
-
     for s_idx in selected_store_indices:
         store = stores[s_idx]
         s_name = str(store.get("restaurant_name", f"Store_{s_idx + 1}") or f"Store_{s_idx + 1}").strip()
-        s_items = get_store_items(store, s_idx, overrides, active_cat_set if all_cats else None)
+        s_items = get_store_items(
+            store, s_idx, overrides, active_cat_set if all_cats else None, norm_rm
+        )
         if s_items:
             ready_stores.append((s_idx, s_name, s_items))
 
     if not ready_stores:
         st.info("Select at least one store with included items to download.")
     else:
-        all_sep_zip = build_all_separated_zip(
-            stores=stores,
-            selected_indices=[x[0] for x in ready_stores],
-            edited_overrides=overrides,
-            active_categories=active_cat_set if all_cats else None,
-            pdf_layout=pdf_layout,
-            notes=pdf_notes,
-            date_stamp=date_stamp,
-        )
+        if st.button("🍜 Prepare Download Packages", type="primary", use_container_width=True):
+            prep_slot = st.empty()
+            per_store: List[Dict[str, Any]] = []
+            for n, (s_idx, s_name, s_items) in enumerate(ready_stores):
+                ui_theme.panda_progress(
+                    prep_slot, n / len(ready_stores), f"Building {html_escape(s_name)}"
+                )
+                data = build_single_store_zip(
+                    store_name=s_name,
+                    source_url=stores[s_idx].get("source_url", ""),
+                    items=s_items,
+                    pdf_layout=pdf_layout,
+                    notes=pdf_notes,
+                    date_stamp=date_stamp,
+                )
+                per_store.append(
+                    {
+                        "idx": s_idx, "name": s_name, "count": len(s_items),
+                        "slug": sanitize_filename(s_name, f"Store_{s_idx + 1}"),
+                        "data": data,
+                    }
+                )
+            all_zip = build_all_separated_zip([(p["slug"], p["data"]) for p in per_store])
+            ui_theme.panda_progress(prep_slot, 1.0, "Packages ready")
+            st.session_state["packages"] = {
+                "all": all_zip, "stores": per_store, "date": date_stamp,
+            }
 
-        st.download_button(
-            label=f"📦 Download All Selected Stores Separated (.ZIP) — {len(ready_stores)} Store Folder(s)",
-            data=all_sep_zip,
-            file_name=f"GrabFood_Separated_Stores_{date_stamp}.zip",
-            mime="application/zip",
-            type="primary",
-            use_container_width=True,
-        )
-
-        st.markdown("**Or download an individual store's separated bundle (PDF + Excel + photos/):**")
-        for s_idx, s_name, s_items in ready_stores:
-            s_slug = sanitize_filename(s_name, f"Store_{s_idx + 1}")
-            single_zip = build_single_store_zip(
-                store_name=s_name,
-                source_url=stores[s_idx].get("source_url", ""),
-                items=s_items,
-                pdf_layout=pdf_layout,
-                notes=pdf_notes,
-                date_stamp=date_stamp,
-                folder_prefix="",
-            )
+        pk = st.session_state.get("packages")
+        if pk:
+            ui_theme.banner("done", "Packages are ready. If you edit anything above, click Prepare again.")
             st.download_button(
-                label=f"📁 {s_name} ({len(s_items)} items) — PDF + Excel + photos/",
-                data=single_zip,
-                file_name=f"{s_slug}_{date_stamp}.zip",
+                label=f"📦 Download All Stores (.ZIP) — {len(pk['stores'])} folder(s)",
+                data=pk["all"],
+                file_name=f"Menus_Separated_Stores_{pk['date']}.zip",
                 mime="application/zip",
-                key=f"dl_single_store_{s_idx}",
+                type="primary",
                 use_container_width=True,
             )
+            st.markdown("**Or download one store (PDF + Excel + photos/):**")
+            for p in pk["stores"]:
+                st.download_button(
+                    label=f"📁 {p['name']} ({p['count']} items)",
+                    data=p["data"],
+                    file_name=f"{p['slug']}_{pk['date']}.zip",
+                    mime="application/zip",
+                    key=f"dl_single_store_{p['idx']}",
+                    use_container_width=True,
+                )
