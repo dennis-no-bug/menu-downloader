@@ -1,20 +1,28 @@
 import asyncio
-import json
 import os
 import queue
 import re
+import ssl
 import sys
 import threading
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
-from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 
 import httpx
 from bs4 import BeautifulSoup, Tag
 from PIL import Image
 
 from crawl4ai import AsyncWebCrawler, BrowserConfig, CacheMode, CrawlerRunConfig
+
+from geniuspos import parse_geniuspos_html
+from sites import origin_of, site_kind
+
+try:
+    import truststore  # uses the Windows certificate store (trusts proxy/AV certificates)
+except Exception:  # pragma: no cover
+    truststore = None
 
 APP_DIR = Path(__file__).resolve().parent
 
@@ -31,7 +39,17 @@ IGNORE_PHRASES = {
     "head over to the grab",
 }
 
+NOISE_RE = re.compile(
+    r"(only online payment|orders? above|minimum order|min\.? order|"
+    r"delivery fee|service (charge|tax)|free delivery|operating hours|"
+    r"we are closed|terms and conditions)",
+    re.IGNORECASE,
+)
+
 LOW_RES_QUERY_KEYS = {"w", "h", "width", "height", "size", "quality", "q", "resize"}
+MAX_CAPTURED_JSON = 300
+
+ProgressCb = Callable[[str, float], None]
 
 
 def _guess_restaurant_name_from_url(url: str) -> str:
@@ -49,6 +67,23 @@ def _guess_restaurant_name_from_url(url: str) -> str:
     return "GrabFood Restaurant"
 
 
+def _guess_restaurant_name_from_html(html: str, url: str) -> str:
+    try:
+        soup = BeautifulSoup(html or "", "html.parser")
+        og = soup.find("meta", attrs={"property": "og:site_name"})
+        if og and og.get("content", "").strip():
+            return og["content"].strip()
+        h1 = soup.find("h1")
+        if h1 and h1.get_text(" ", strip=True):
+            return re.sub(r"\s+", " ", h1.get_text(" ", strip=True))[:80]
+        if soup.title and soup.title.get_text(strip=True):
+            return re.sub(r"\s+", " ", soup.title.get_text(strip=True))[:80]
+    except Exception:
+        pass
+    host = urlparse(url).hostname or ""
+    return host.split(".")[0].replace("-", " ").title() or "Restaurant"
+
+
 def _configure_tls_env() -> None:
     combined_ca = APP_DIR / "combined-ca.pem"
     if combined_ca.exists():
@@ -58,20 +93,36 @@ def _configure_tls_env() -> None:
         os.environ.setdefault("CURL_CA_BUNDLE", ca_path)
 
 
+def _build_ssl_context() -> Any:
+    """Prefers the Windows certificate store; falls back to combined-ca.pem, then defaults."""
+    if truststore is not None:
+        try:
+            return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        except Exception:
+            pass
+    ca = os.environ.get("SSL_CERT_FILE")
+    if ca and Path(ca).exists():
+        return ssl.create_default_context(cafile=ca)
+    return ssl.create_default_context()
+
+
 def _is_banner_noise(text: str) -> bool:
     low = (text or "").strip().lower()
-    return any(p in low for p in IGNORE_PHRASES)
+    return any(p in low for p in IGNORE_PHRASES) or bool(NOISE_RE.search(low))
 
 
-def _format_price(val: Any) -> str:
-    if val is None:
+def _format_price(val: Any, minor_units: Optional[bool] = None) -> str:
+    """minor_units=True: integer cents. False: already in RM.
+    None: legacy heuristic (int >= 1000 is treated as cents)."""
+    if val is None or isinstance(val, bool):
         return ""
     if isinstance(val, (int, float)):
         if val <= 0:
             return ""
-        if isinstance(val, int) and val >= 1000:
-            return f"{val / 100:.2f}"
-        return f"{float(val):.2f}"
+        if minor_units is None:
+            minor_units = isinstance(val, int) and val >= 1000
+        amount = val / 100 if minor_units else float(val)
+        return f"{amount:.2f}"
     text = str(val).strip()
     if not text:
         return ""
@@ -101,14 +152,8 @@ def _clean_image_url(url: str) -> str:
 
 def _extract_image_url_from_dict(obj: Dict[str, Any]) -> str:
     for key in (
-        "imgHref",
-        "imgUrl",
-        "imageUrl",
-        "image_url",
-        "photoUrl",
-        "photo_url",
-        "thumbnailUrl",
-        "src",
+        "imgHref", "imgUrl", "imageUrl", "image_url",
+        "photoUrl", "photo_url", "thumbnailUrl", "src",
     ):
         val = obj.get(key)
         if isinstance(val, str) and val.startswith(("http://", "https://")):
@@ -139,8 +184,7 @@ def _extract_image_url_from_card(card: Tag) -> str:
                 continue
             if attr == "srcset":
                 parts = [p.strip() for p in raw_val.split(",") if p.strip()]
-                best_url = ""
-                best_score = -1
+                best_url, best_score = "", -1
                 for part in parts:
                     tokens = part.split()
                     candidate_url = tokens[0]
@@ -150,8 +194,7 @@ def _extract_image_url_from_card(card: Tag) -> str:
                         if m:
                             score = int(m.group(1))
                     if candidate_url.startswith(("http://", "https://")) and score >= best_score:
-                        best_score = score
-                        best_url = candidate_url
+                        best_score, best_url = score, candidate_url
                 if best_url:
                     return _clean_image_url(best_url)
             else:
@@ -194,20 +237,14 @@ def _parse_grabfood_json_payloads(
     items: List[Dict[str, Any]] = []
     seen: Set[Tuple[str, str]] = set()
 
-    def add_item(
-        category: str,
-        name: str,
-        price: str,
-        description: str,
-        image_url: str,
-    ) -> None:
+    def add_item(category, name, price, description, image_url, minor=None) -> None:
         clean_name = re.sub(r"\s+", " ", (name or "")).strip()
         clean_desc = re.sub(r"\s+", " ", (description or "")).strip()
         if not clean_name or len(clean_name) > 160:
             return
         if _is_banner_noise(clean_name) or _is_banner_noise(clean_desc):
             return
-        clean_price = _format_price(price)
+        clean_price = _format_price(price, minor)
         if not clean_price and not image_url:
             return
         key = (clean_name.lower(), clean_price.lower())
@@ -237,7 +274,11 @@ def _parse_grabfood_json_payloads(
                             restaurant_name = sub[n_key].strip()
                             break
 
-            if not restaurant_name and isinstance(node.get("merchantName"), str) and node["merchantName"].strip():
+            if (
+                not restaurant_name
+                and isinstance(node.get("merchantName"), str)
+                and node["merchantName"].strip()
+            ):
                 restaurant_name = node["merchantName"].strip()
 
             cat_title = current_cat
@@ -261,10 +302,12 @@ def _parse_grabfood_json_payloads(
             )
             if item_name and has_price_or_img:
                 raw_price = node.get("price")
+                minor: Optional[bool] = None
                 if raw_price is None and isinstance(node.get("priceV2"), dict):
                     raw_price = node["priceV2"].get("amountDisplay") or node["priceV2"].get("price")
                 if raw_price is None and node.get("priceInMinorUnit") is not None:
                     raw_price = node.get("priceInMinorUnit")
+                    minor = True
 
                 desc = ""
                 for d_key in ("description", "desc", "subtitle", "itemDescription"):
@@ -278,6 +321,7 @@ def _parse_grabfood_json_payloads(
                     price=raw_price,
                     description=desc,
                     image_url=_extract_image_url_from_dict(node),
+                    minor=minor,
                 )
 
             for k, v in node.items():
@@ -441,76 +485,184 @@ def _parse_rendered_html(html: str, fallback_name: str) -> Tuple[str, List[Dict[
     return restaurant_name, items
 
 
+def _image_only_items(html: str, base_url: str) -> List[Dict[str, Any]]:
+    """Last resort: images with a nearby short text line become items for manual review."""
+    soup = BeautifulSoup(html or "", "html.parser")
+    out: List[Dict[str, Any]] = []
+    seen: Set[Tuple[str, str]] = set()
+    for img in soup.find_all("img"):
+        src = (img.get("src") or img.get("data-src") or "").strip()
+        if not src or src.startswith("data:"):
+            continue
+        src = urljoin(base_url, src)
+        w = img.get("width") or ""
+        if w.isdigit() and int(w) < 80:
+            continue
+        box = img.find_parent(["li", "div", "article"])
+        text = box.get_text(" ", strip=True) if box else (img.get("alt") or "")
+        text = re.sub(r"\s+", " ", text)[:90]
+        if not text or _is_banner_noise(text) or (text.lower(), src) in seen:
+            continue
+        seen.add((text.lower(), src))
+        out.append(
+            {
+                "include": True,
+                "category": "Menu",
+                "food_name": text,
+                "price": "",
+                "description": "",
+                "image_url": _clean_image_url(src),
+                "image_bytes": None,
+            }
+        )
+    return out[:200]
+
+
+def _mark_review(items: List[Dict[str, Any]], download_images: bool) -> None:
+    for it in items:
+        why = []
+        if not it.get("price"):
+            why.append("no price")
+        if not it.get("image_url"):
+            why.append("no photo URL")
+        elif download_images and not it.get("image_bytes"):
+            why.append("photo download failed")
+        it["review"] = ", ".join(why)
+
+
 async def _download_single_image(
     client: httpx.AsyncClient,
     url: str,
+    min_size_px: int = 540,
     max_size_px: int = 1200,
+    debug_errors: Optional[List[str]] = None,
+    retries: int = 2,
 ) -> Optional[bytes]:
     if not url or not url.startswith(("http://", "https://")):
         return None
-    try:
-        resp = await client.get(url, timeout=15.0, follow_redirects=True)
-        resp.raise_for_status()
-        img = Image.open(BytesIO(resp.content))
-        if img.mode in ("RGBA", "P", "LA"):
-            bg = Image.new("RGB", img.size, (255, 255, 255))
-            if img.mode == "P":
-                img = img.convert("RGBA")
-            bg.paste(img, mask=img.split()[-1] if "A" in img.mode else None)
-            img = bg
-        elif img.mode != "RGB":
-            img = img.convert("RGB")
+    for attempt in range(retries + 1):
+        try:
+            resp = await client.get(url, timeout=15.0, follow_redirects=True)
+            resp.raise_for_status()
+            img = Image.open(BytesIO(resp.content))
+            if img.mode in ("RGBA", "P", "LA"):
+                bg = Image.new("RGB", img.size, (255, 255, 255))
+                if img.mode == "P":
+                    img = img.convert("RGBA")
+                bg.paste(img, mask=img.split()[-1] if "A" in img.mode else None)
+                img = bg
+            elif img.mode != "RGB":
+                img = img.convert("RGB")
 
-        img.thumbnail((max_size_px, max_size_px), Image.Resampling.LANCZOS)
-        out = BytesIO()
-        img.save(
-            out,
-            format="JPEG",
-            quality=95,
-            subsampling=0,
-            optimize=True,
-        )
-        return out.getvalue()
-    except Exception:
-        return None
+            w, h = img.size
+            if w < min_size_px or h < min_size_px:
+                scale = max(min_size_px / max(w, 1), min_size_px / max(h, 1))
+                new_w = max(min_size_px, int(round(w * scale)))
+                new_h = max(min_size_px, int(round(h * scale)))
+                img = img.resize((new_w, new_h), Image.Resampling.LANCZOS)
+
+            w, h = img.size
+            if w > max_size_px or h > max_size_px:
+                img.thumbnail((max_size_px, max_size_px), Image.Resampling.LANCZOS)
+
+            out = BytesIO()
+            img.save(out, format="JPEG", quality=95, subsampling=0, optimize=True)
+            return out.getvalue()
+        except Exception as exc:
+            if attempt < retries:
+                await asyncio.sleep(0.6 * (attempt + 1))
+                continue
+            if debug_errors is not None and len(debug_errors) < 10:
+                debug_errors.append(f"{type(exc).__name__}: {str(exc)[:120]} ({url[-60:]})")
+    return None
+
+
+async def _download_all_images(
+    items: List[Dict[str, Any]],
+    page_url: str,
+    notify: Callable[[str, float], None],
+) -> None:
+    """Single download pass. Uses the Windows cert store so proxy/antivirus certificates work."""
+    with_urls = sum(1 for it in items if it.get("image_url"))
+    if with_urls == 0:
+        notify("No photo URLs found.", 0.95)
+        return
+
+    notify(f"Downloading photos ({with_urls} URLs)...", 0.6)
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        ),
+        "Referer": origin_of(page_url) or "https://food.grab.com/",
+        "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+    }
+    sem = asyncio.Semaphore(8)
+    errors: List[str] = []
+    done = 0
+
+    async with httpx.AsyncClient(
+        headers=headers, verify=_build_ssl_context(), timeout=20.0
+    ) as client:
+
+        async def fetch_bounded(entry: Dict[str, Any]) -> None:
+            nonlocal done
+            if not entry.get("image_url"):
+                return
+            async with sem:
+                entry["image_bytes"] = await _download_single_image(
+                    client, entry["image_url"],
+                    min_size_px=540, max_size_px=1200, debug_errors=errors,
+                )
+            done += 1
+            notify(f"Downloading photos {done}/{with_urls}", 0.6 + 0.35 * done / with_urls)
+
+        await asyncio.gather(*(fetch_bounded(it) for it in items))
+
+    ok = sum(1 for it in items if it.get("image_bytes"))
+    notify(f"Downloaded {ok}/{with_urls} photos.", 0.95)
+    if errors:
+        notify("Photo errors: " + " | ".join(errors[:3]), 0.95)
 
 
 async def _scrape_async(
     url: str,
     scroll_delay: float = 0.6,
     download_images: bool = True,
-    progress_cb: Optional[Callable[[str], None]] = None,
+    progress_cb: Optional[ProgressCb] = None,
 ) -> Dict[str, Any]:
-    def notify(msg: str) -> None:
+    def notify(msg: str, frac: float) -> None:
         if progress_cb:
-            progress_cb(msg)
+            progress_cb(msg, max(0.0, min(1.0, frac)))
 
     _configure_tls_env()
-    notify("Launching browser and loading GrabFood page...")
+    kind = site_kind(url)
+    notify("Launching browser and loading page...", 0.05)
 
     captured_json: List[Any] = []
+    browser_cfg = BrowserConfig(headless=True, verbose=False)
 
-    browser_cfg = BrowserConfig(
-        headless=True,
-        verbose=False,
-    )
-
-    run_config = CrawlerRunConfig(
+    run_kwargs: Dict[str, Any] = dict(
         cache_mode=CacheMode.BYPASS,
         scan_full_page=True,
         scroll_delay=scroll_delay,
-        wait_for="css:img",
         page_timeout=60000,
     )
+    if kind == "grab":
+        run_kwargs["wait_for"] = "css:img"
+    else:
+        run_kwargs["delay_before_return_html"] = 3.0
+    run_config = CrawlerRunConfig(**run_kwargs)
 
     async with AsyncWebCrawler(config=browser_cfg) as crawler:
         async def _capture_responses(page, **kwargs):
             async def on_response(response):
                 try:
+                    if len(captured_json) >= MAX_CAPTURED_JSON:
+                        return
                     ct = (response.headers.get("content-type") or "").lower()
-                    if "application/json" in ct or "json" in ct:
-                        data = await response.json()
-                        captured_json.append(data)
+                    if "json" in ct:
+                        captured_json.append(await response.json())
                 except Exception:
                     pass
 
@@ -519,7 +671,7 @@ async def _scrape_async(
 
         crawler.crawler_strategy.set_hook("on_page_context_created", _capture_responses)
 
-        notify("Scrolling page and parsing menu cards + high-res photos...")
+        notify("Scrolling page and reading menu...", 0.2)
         result = await crawler.arun(url=url, config=run_config)
 
     if not result.success:
@@ -527,62 +679,58 @@ async def _scrape_async(
             f"Failed to load page: {result.error_message or 'Unknown browser error'}"
         )
 
-    fallback_name = _guess_restaurant_name_from_url(url)
+    html = result.html or ""
+    notify("Parsing menu items...", 0.55)
 
-    restaurant_name, cleaned_items = _parse_rendered_html(
-        result.html or "", fallback_name
-    )
-    if len(cleaned_items) < 2 and captured_json:
-        j_name, json_items = _parse_grabfood_json_payloads(
-            captured_json, restaurant_name
-        )
-        if len(json_items) > len(cleaned_items):
-            restaurant_name = j_name or restaurant_name
-            cleaned_items = json_items
+    if kind == "grab":
+        fallback_name = _guess_restaurant_name_from_url(url)
+        restaurant_name, cleaned_items = _parse_rendered_html(html, fallback_name)
+        if len(cleaned_items) < 2 and captured_json:
+            j_name, json_items = _parse_grabfood_json_payloads(captured_json, restaurant_name)
+            if len(json_items) > len(cleaned_items):
+                restaurant_name = j_name or restaurant_name
+                cleaned_items = json_items
+    elif kind == "geniuspos":
+        fallback_name = _guess_restaurant_name_from_html(html, url)
+        restaurant_name, cleaned_items = parse_geniuspos_html(html, url, fallback_name)
+        if not cleaned_items:  # layout changed: fall back to the generic path
+            j_name, json_items = _parse_grabfood_json_payloads(captured_json, fallback_name)
+            h_name, html_items = _parse_rendered_html(html, fallback_name)
+            cleaned_items = json_items if len(json_items) >= len(html_items) else html_items
+            restaurant_name = h_name or j_name
+    else:
+        fallback_name = _guess_restaurant_name_from_html(html, url)
+        j_name, json_items = _parse_grabfood_json_payloads(captured_json, fallback_name)
+        h_name, html_items = _parse_rendered_html(html, fallback_name)
+        if len(json_items) >= len(html_items):
+            restaurant_name, cleaned_items = j_name or h_name, json_items
+        else:
+            restaurant_name, cleaned_items = h_name or j_name, html_items
+        if not cleaned_items:
+            cleaned_items = _image_only_items(html, url)
+
+    notify(f"Found {len(cleaned_items)} items.", 0.6)
 
     if download_images and cleaned_items:
-        notify(f"Downloading photos for {len(cleaned_items)} menu items...")
-        headers = {
-            "User-Agent": (
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-            ),
-            "Referer": "https://food.grab.com/",
-        }
-        sem = asyncio.Semaphore(8)
-        ca_bundle = os.environ.get("SSL_CERT_FILE") or True
+        await _download_all_images(cleaned_items, url, notify)
 
-        async with httpx.AsyncClient(headers=headers, verify=ca_bundle) as client:
-            async def fetch_bounded(entry: Dict[str, Any]) -> None:
-                async with sem:
-                    entry["image_bytes"] = await _download_single_image(
-                        client, entry["image_url"]
-                    )
-
-            await asyncio.gather(*(fetch_bounded(it) for it in cleaned_items))
-
-    notify("Done!")
-    return {
-        "restaurant_name": restaurant_name,
-        "source_url": url,
-        "items": cleaned_items,
-    }
+    _mark_review(cleaned_items, download_images)
+    notify("Done!", 1.0)
+    return {"restaurant_name": restaurant_name, "source_url": url, "items": cleaned_items}
 
 
 def run_grabfood_scrape(
     url: str,
-    provider: str = "",
-    api_key: str = "",
     scroll_delay: float = 0.6,
     download_images: bool = True,
-    progress_cb: Optional[Callable[[str], None]] = None,
-    ollama_base_url: str = "",
+    progress_cb: Optional[ProgressCb] = None,
 ) -> Dict[str, Any]:
-    """Thread-safe synchronous entry point using ProactorEventLoop on Windows."""
+    """Thread-safe sync entry point (ProactorEventLoop on Windows).
+    progress_cb receives (message, fraction 0..1)."""
     msg_queue: "queue.Queue[tuple[str, Any]]" = queue.Queue()
 
-    def _thread_progress(msg: str) -> None:
-        msg_queue.put(("progress", msg))
+    def _thread_progress(msg: str, frac: float) -> None:
+        msg_queue.put(("progress", (msg, frac)))
 
     def _worker() -> None:
         if sys.platform.startswith("win"):
@@ -612,7 +760,7 @@ def run_grabfood_scrape(
         kind, payload = msg_queue.get()
         if kind == "progress":
             if progress_cb:
-                progress_cb(payload)
+                progress_cb(payload[0], payload[1])
         elif kind == "done":
             worker.join(timeout=2)
             return payload
