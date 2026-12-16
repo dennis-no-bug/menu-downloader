@@ -1,47 +1,81 @@
+import io
+import os
 import re
 import zipfile
 from datetime import datetime
-from io import BytesIO
+from pathlib import Path
 from typing import Any, Dict, List
-from xml.sax.saxutils import escape
+from xml.sax.saxutils import escape as _esc
 
-import pandas as pd
+import openpyxl
+from PIL import Image as PILImage
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import mm
-from reportlab.platypus import (
-    Image as RLImage,
-    Paragraph,
-    SimpleDocTemplate,
-    Spacer,
-    Table,
-    TableStyle,
-)
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
+from reportlab.platypus import Image as RLImage
+from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+
+_RESERVED = {
+    "CON", "PRN", "AUX", "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+
+_FONTS_READY = False
+_ZH, _KO = "Helvetica", "Helvetica"
+_HANGUL = re.compile(r"[\u1100-\u11FF\u3130-\u318F\uAC00-\uD7AF]+")
 
 
-BRAND_GREEN = colors.HexColor("#00B14F")
-DARK_TEXT = colors.HexColor("#1F2937")
-MUTED_TEXT = colors.HexColor("#6B7280")
-LIGHT_BG = colors.HexColor("#F9FAFB")
-BORDER_GRAY = colors.HexColor("#E5E7EB")
+def _register(name: str, files: List[str], windir: Path) -> str:
+    for f in files:
+        p = windir / "Fonts" / f
+        if p.exists():
+            for kwargs in ({"subfontIndex": 0}, {}):
+                try:
+                    pdfmetrics.registerFont(TTFont(name, str(p), **kwargs))
+                    return name
+                except Exception:
+                    continue
+    return "Helvetica"
 
 
-def sanitize_filename(name: str, fallback: str = "item") -> str:
-    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "", name).strip()
-    cleaned = re.sub(r"\s+", "_", cleaned)
-    return cleaned[:60] or fallback
+def _get_cjk_font_name() -> str:
+    """Registers Chinese and Korean fonts once. Returns the Chinese/Latin font name."""
+    global _FONTS_READY, _ZH, _KO
+    if not _FONTS_READY:
+        windir = Path(os.environ.get("WINDIR", r"C:\Windows"))
+        _ZH = _register("ZHFont", ["msyh.ttc", "simhei.ttf", "simsun.ttc"], windir)
+        _KO = _register("KOFont", ["malgun.ttf", "malgunsl.ttf"], windir)
+        _FONTS_READY = True
+    return _ZH
 
 
-def _rl_image_from_bytes(img_bytes: bytes | None, width_mm: float, height_mm: float):
-    if not img_bytes:
-        return None
-    try:
-        bio = BytesIO(img_bytes)
-        im = RLImage(bio, width=width_mm * mm, height=height_mm * mm, kind="proportional")
-        return im
-    except Exception:
-        return None
+def _mark(text: str) -> str:
+    """Escapes text and wraps Hangul runs in the Korean font."""
+    out = _esc(str(text or ""))
+    if _KO == "Helvetica":
+        return out
+    return _HANGUL.sub(lambda m: f'<font name="{_KO}">{m.group(0)}</font>', out)
+
+
+def _fit_image_dimensions(img_bytes: bytes, max_w: float, max_h: float) -> tuple[float, float]:
+    with PILImage.open(io.BytesIO(img_bytes)) as im:
+        orig_w, orig_h = im.size
+    if orig_w <= 0 or orig_h <= 0:
+        return max_w, max_h
+    ratio = min(max_w / float(orig_w), max_h / float(orig_h))
+    return max(1.0, orig_w * ratio), max(1.0, orig_h * ratio)
+
+
+def sanitize_filename(name: str, fallback: str = "GrabFood_Menu") -> str:
+    cleaned = re.sub(r'[\\/*?:"<>|]+', "_", (name or "").strip())
+    cleaned = re.sub(r"\s+", "_", cleaned).strip("_. ")
+    if cleaned.upper() in _RESERVED:
+        cleaned = f"_{cleaned}"
+    return cleaned[:80] if cleaned else fallback
 
 
 def generate_menu_pdf(
@@ -51,170 +85,148 @@ def generate_menu_pdf(
     layout_mode: str = "Catalog Grid (2 per row)",
     notes: str = "",
 ) -> bytes:
-    buf = BytesIO()
-    doc = SimpleDocTemplate(
-        buf,
-        pagesize=A4,
-        leftMargin=14 * mm,
-        rightMargin=14 * mm,
-        topMargin=14 * mm,
-        bottomMargin=14 * mm,
-        title=f"{restaurant_name} - GrabFood Menu",
-    )
+    font_name = _get_cjk_font_name()
 
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buf, pagesize=A4,
+        leftMargin=14 * mm, rightMargin=14 * mm, topMargin=14 * mm, bottomMargin=14 * mm,
+    )
     styles = getSampleStyleSheet()
     title_style = ParagraphStyle(
-        "MenuTitle",
-        parent=styles["Heading1"],
-        fontSize=18,
-        leading=22,
-        textColor=DARK_TEXT,
-        spaceAfter=2,
+        "StoreTitle", parent=styles["Heading1"], fontName=font_name, fontSize=16,
+        leading=20, alignment=0, textColor=colors.HexColor("#111827"), spaceAfter=4,
     )
-    meta_style = ParagraphStyle(
-        "MenuMeta",
-        parent=styles["Normal"],
-        fontSize=9,
-        leading=12,
-        textColor=MUTED_TEXT,
-        spaceAfter=8,
+    sub_style = ParagraphStyle(
+        "SubInfo", parent=styles["Normal"], fontName=font_name, fontSize=9,
+        leading=12, alignment=0, textColor=colors.HexColor("#4B5563"), spaceAfter=8,
     )
     cat_style = ParagraphStyle(
-        "CatHeader",
-        parent=styles["Heading2"],
-        fontSize=12,
-        leading=15,
-        textColor=BRAND_GREEN,
-        spaceBefore=10,
-        spaceAfter=4,
+        "CatHeading", parent=styles["Heading2"], fontName=font_name, fontSize=12,
+        leading=16, alignment=0, textColor=colors.HexColor("#D70F64"),
+        spaceBefore=10, spaceAfter=6,
     )
     item_title_style = ParagraphStyle(
-        "ItemTitle",
-        parent=styles["Normal"],
-        fontSize=10,
-        leading=13,
-        textColor=DARK_TEXT,
-    )
-    price_style = ParagraphStyle(
-        "ItemPrice",
-        parent=styles["Normal"],
-        fontSize=10,
-        leading=13,
-        textColor=BRAND_GREEN,
+        "ItemTitle", parent=styles["Normal"], fontName=font_name, fontSize=10,
+        leading=13, alignment=0, textColor=colors.HexColor("#111827"),
     )
     desc_style = ParagraphStyle(
-        "ItemDesc",
-        parent=styles["Normal"],
-        fontSize=8.5,
-        leading=11,
-        textColor=MUTED_TEXT,
+        "DescStyle", parent=styles["Normal"], fontName=font_name, fontSize=8.5,
+        leading=11.5, alignment=0, textColor=colors.HexColor("#374151"),
     )
 
-    story: List[Any] = []
-    scraped_at = datetime.now().strftime("%d %b %Y, %I:%M %p")
-
-    story.append(Paragraph(escape(restaurant_name), title_style))
-    meta_lines = f"Exported on {escape(scraped_at)} &bull; Total items: {len(items)}"
+    story: List[Any] = [Paragraph(_mark(restaurant_name or "Menu"), title_style)]
+    meta_parts = [f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M')}"]
+    if notes:
+        meta_parts.append(notes)
     if source_url:
-        meta_lines += f"<br/>Source: {escape(source_url)}"
-    if notes.strip():
-        meta_lines += f"<br/>Notes: {escape(notes.strip())}"
-    story.append(Paragraph(meta_lines, meta_style))
-    story.append(Spacer(1, 4 * mm))
+        meta_parts.append(source_url)
+    story.append(Paragraph(_mark(" | ".join(meta_parts)), sub_style))
 
-    # Group items by category while preserving order
     grouped: Dict[str, List[Dict[str, Any]]] = {}
     for it in items:
-        cat = str(it.get("category") or "Menu").strip()
+        cat = str(it.get("category", "Menu") or "Menu").strip()
         grouped.setdefault(cat, []).append(it)
 
-    for category, cat_items in grouped.items():
-        story.append(Paragraph(escape(category), cat_style))
+    is_grid = "Grid" in (layout_mode or "")
 
-        if "Grid" in layout_mode:
-            card_width = 88 * mm
-            cards = []
+    for cat, cat_items in grouped.items():
+        story.append(Paragraph(_mark(cat), cat_style))
+        if is_grid:
+            cards: List[Any] = []
+            col_w = (A4[0] - 28 * mm - 6 * mm) / 2.0
+            inner_w = col_w - 12 * mm
+            max_photo_h = 36 * mm
+
             for it in cat_items:
-                img_flow = _rl_image_from_bytes(it.get("image_bytes"), 30, 30)
-                if img_flow is None:
-                    img_flow = Paragraph("<i>No image</i>", desc_style)
+                cell_parts: List[Any] = []
+                img_bytes = it.get("image_bytes")
+                if img_bytes:
+                    try:
+                        draw_w, draw_h = _fit_image_dimensions(
+                            img_bytes, max_w=inner_w, max_h=max_photo_h
+                        )
+                        img = RLImage(io.BytesIO(img_bytes), width=draw_w, height=draw_h)
+                        img.hAlign = "LEFT"
+                        cell_parts.append(img)
+                        cell_parts.append(Spacer(1, 3 * mm))
+                    except Exception:
+                        pass
 
-                name_p = Paragraph(f"<b>{escape(it.get('food_name', ''))}</b>", item_title_style)
-                price_txt = escape(it.get("price", ""))
-                price_p = Paragraph(f"<b>{price_txt}</b>" if price_txt else "", price_style)
-                desc_txt = escape(it.get("description", ""))
-                desc_p = Paragraph(desc_txt, desc_style)
+                name_txt = it.get("food_name", "")
+                price_txt = f" — {it.get('price', '')}" if it.get("price") else ""
+                cell_parts.append(Paragraph(_mark(name_txt + price_txt), item_title_style))
+                if it.get("description"):
+                    cell_parts.append(Spacer(1, 1.5 * mm))
+                    cell_parts.append(Paragraph(_mark(it["description"]), desc_style))
 
-                inner = Table(
-                    [[img_flow, [name_p, price_p, Spacer(1, 1.5 * mm), desc_p]]],
-                    colWidths=[32 * mm, 52 * mm],
-                )
-                inner.setStyle(
+                card_tbl = Table([[cell_parts]], colWidths=[col_w])
+                card_tbl.setStyle(
                     TableStyle(
                         [
+                            ("BOX", (0, 0), (-1, -1), 0.6, colors.HexColor("#F8C6DA")),
+                            ("TOPPADDING", (0, 0), (-1, -1), 6),
+                            ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+                            ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                            ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+                            ("ALIGN", (0, 0), (-1, -1), "LEFT"),
                             ("VALIGN", (0, 0), (-1, -1), "TOP"),
-                            ("LEFTPADDING", (0, 0), (-1, -1), 3),
-                            ("RIGHTPADDING", (0, 0), (-1, -1), 3),
-                            ("TOPPADDING", (0, 0), (-1, -1), 3),
-                            ("BOTTOMPADDING", (0, 0), (-1, -1), 3),
                         ]
                     )
                 )
-                cards.append(inner)
+                cards.append(card_tbl)
 
             rows = []
             for i in range(0, len(cards), 2):
                 left = cards[i]
                 right = cards[i + 1] if i + 1 < len(cards) else ""
                 rows.append([left, right])
-
-            grid_table = Table(rows, colWidths=[card_width, card_width], hAlign="LEFT")
-            grid_table.setStyle(
+            grid_tbl = Table(rows, colWidths=[col_w, col_w + 6 * mm], hAlign="LEFT")
+            grid_tbl.setStyle(
                 TableStyle(
                     [
-                        ("BOX", (0, 0), (-1, -1), 0.5, BORDER_GRAY),
-                        ("INNERGRID", (0, 0), (-1, -1), 0.5, BORDER_GRAY),
+                        ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                        ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+                        ("TOPPADDING", (0, 0), (-1, -1), 2),
+                        ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+                        ("ALIGN", (0, 0), (-1, -1), "LEFT"),
                         ("VALIGN", (0, 0), (-1, -1), "TOP"),
-                        ("TOPPADDING", (0, 0), (-1, -1), 4),
-                        ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
                     ]
                 )
             )
-            story.append(grid_table)
+            story.append(grid_tbl)
         else:
-            table_rows = [
-                [
-                    Paragraph("<b>Photo</b>", item_title_style),
-                    Paragraph("<b>Food Name &amp; Description</b>", item_title_style),
-                    Paragraph("<b>Price</b>", item_title_style),
-                ]
-            ]
+            table_data: List[List[Any]] = [["Category", "Dish Name", "Price", "Description"]]
             for it in cat_items:
-                img_flow = _rl_image_from_bytes(it.get("image_bytes"), 22, 22)
-                if img_flow is None:
-                    img_flow = Paragraph("<i>No image</i>", desc_style)
-                details = [Paragraph(f"<b>{escape(it.get('food_name', ''))}</b>", item_title_style)]
-                if it.get("description"):
-                    details.append(Paragraph(escape(it["description"]), desc_style))
-                price_p = Paragraph(f"<b>{escape(it.get('price', ''))}</b>", price_style)
-                table_rows.append([img_flow, details, price_p])
-
-            tbl = Table(table_rows, colWidths=[26 * mm, 124 * mm, 30 * mm], repeatRows=1, hAlign="LEFT")
-            tbl.setStyle(
+                table_data.append(
+                    [
+                        Paragraph(_mark(it.get("category", "Menu")), desc_style),
+                        Paragraph(_mark(it.get("food_name", "")), item_title_style),
+                        Paragraph(_mark(it.get("price", "")), desc_style),
+                        Paragraph(_mark(it.get("description", "")), desc_style),
+                    ]
+                )
+            list_tbl = Table(
+                table_data,
+                colWidths=[34 * mm, 62 * mm, 24 * mm, 62 * mm],
+                repeatRows=1,
+                hAlign="LEFT",
+            )
+            list_tbl.setStyle(
                 TableStyle(
                     [
-                        ("BACKGROUND", (0, 0), (-1, 0), LIGHT_BG),
-                        ("BOX", (0, 0), (-1, -1), 0.5, BORDER_GRAY),
-                        ("INNERGRID", (0, 0), (-1, -1), 0.5, BORDER_GRAY),
-                        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-                        ("TOPPADDING", (0, 0), (-1, -1), 4),
-                        ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+                        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#D70F64")),
+                        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+                        ("FONTNAME", (0, 0), (-1, 0), font_name),
+                        ("FONTSIZE", (0, 0), (-1, 0), 9),
+                        ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#F8C6DA")),
+                        ("ALIGN", (0, 0), (-1, -1), "LEFT"),
+                        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                        ("PADDING", (0, 0), (-1, -1), 5),
                     ]
                 )
             )
-            story.append(tbl)
-
-        story.append(Spacer(1, 3 * mm))
+            story.append(list_tbl)
 
     doc.build(story)
     return buf.getvalue()
@@ -225,36 +237,38 @@ def generate_assets_zip(
     source_url: str,
     items: List[Dict[str, Any]],
 ) -> bytes:
-    """Creates a ZIP containing an Excel sheet + renamed food images."""
-    zip_buf = BytesIO()
-    rows_for_excel = []
+    slug = sanitize_filename(restaurant_name, "Store")
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Menu"
+    ws.append(
+        ["Category", "Food Name", "Price", "Description", "Photo File", "Image URL", "Review Note"]
+    )
 
-    with zipfile.ZipFile(zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
+    zip_buf = io.BytesIO()
+    with zipfile.ZipFile(zip_buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for idx, it in enumerate(items, start=1):
-            safe_food = sanitize_filename(it.get("food_name", ""), f"item_{idx:02d}")
-            img_filename = ""
-            if it.get("image_bytes"):
-                img_filename = f"images/{idx:02d}_{safe_food}.jpg"
-                zf.writestr(img_filename, it["image_bytes"])
+            photo_name = ""
+            img_bytes = it.get("image_bytes")
+            if img_bytes:
+                item_slug = sanitize_filename(it.get("food_name", f"item_{idx}"), f"item_{idx}")
+                photo_name = f"{idx:03d}_{item_slug}.jpg"
+                zf.writestr(f"photos/{photo_name}", img_bytes)
 
-            rows_for_excel.append(
-                {
-                    "No.": idx,
-                    "Restaurant": restaurant_name,
-                    "Category": it.get("category", ""),
-                    "Food Name": it.get("food_name", ""),
-                    "Price": it.get("price", ""),
-                    "Description": it.get("description", ""),
-                    "Saved Image File": img_filename,
-                    "Original Image URL": it.get("image_url", ""),
-                    "Source URL": source_url,
-                }
+            ws.append(
+                [
+                    it.get("category", "Menu"),
+                    it.get("food_name", ""),
+                    it.get("price", ""),
+                    it.get("description", ""),
+                    f"photos/{photo_name}" if photo_name else "",
+                    it.get("image_url", ""),
+                    it.get("review", ""),
+                ]
             )
 
-        excel_buf = BytesIO()
-        df = pd.DataFrame(rows_for_excel)
-        with pd.ExcelWriter(excel_buf, engine="openpyxl") as writer:
-            df.to_excel(writer, sheet_name="Menu Items", index=False)
-        zf.writestr(f"{sanitize_filename(restaurant_name, 'GrabFood_Menu')}.xlsx", excel_buf.getvalue())
+        xlsx_buf = io.BytesIO()
+        wb.save(xlsx_buf)
+        zf.writestr(f"{slug}_Menu.xlsx", xlsx_buf.getvalue())
 
     return zip_buf.getvalue()
